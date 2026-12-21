@@ -1,9 +1,10 @@
-// Draws the board and replays engine events. Never decides anything about the rules.
-import {LENGTH, SEATS_PER_ROW, CAPACITY, MAX_SPOTS, STEP, isWide, isMystery, BASE_SPOTS} from './engine.js';
+// Draws the board. The engine settles each tap at once; here the track really turns, people
+// get off only at the exit, and it always ends up where the engine already is.
+import {LENGTH, SEATS_PER_ROW, CAPACITY, MAX_SPOTS, STEP, rect, isMystery} from './engine.js';
 
 export const COLORS = [
   ['#ef4056', '#b81d35'], ['#2f7df6', '#1a55b8'], ['#ffc52e', '#cc8f00'], ['#2fb860', '#1b8040'], ['#9a55e8', '#6b2fb0'],
-  ['#ff8a2b', '#c75c08'], ['#25c4d9', '#128a9b'], ['#ff7fc0', '#cc4a8e'], ['#8a5a3c', '#5d3922'],
+  ['#ff8a2b', '#c75c08'], ['#25c4d9', '#128a9b'], ['#ff7fc0', '#cc4a8e'], ['#8a5a3c', '#5d3922'], ['#fbfaff', '#a9a6c9'],
 ];
 const INK = '#2b2a4c', ROAD = '#4b4a70', ROAD_EDGE = '#ffffff', GROUND = '#dff1ea', LOT = '#f7efe0', LOT_EDGE = '#e6d8bd';
 if (!CanvasRenderingContext2D.prototype.roundRect) {  // iPadOS 15 and older
@@ -13,7 +14,10 @@ if (!CanvasRenderingContext2D.prototype.roundRect) {  // iPadOS 15 and older
     this.arcTo(x, y + h, x, y, r); this.arcTo(x, y, x + w, y, r); this.closePath();
   };
 }
-const LONGEST = 4000;                          // ms one tap may take to play out
+const markOn = color => color === 9 ? '#4b4a70' : '#fff';   // symbols and arrows; white needs a dark one
+const LAP = 3400, IDLE_LAP = 16000;            // ms for one turn of the track, with and without people boarding
+const PATIENCE = 1500;                         // ms before a long chain starts to speed up
+const JOIN = .5;                               // where on the track new people step on: the crossing, upper strand
 const lerp = (a, b, t) => a + (b - a) * t;
 const ease = t => t < .5 ? 2 * t * t : 1 - (2 - 2 * t) ** 2 / 2;
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -38,6 +42,7 @@ function symbol(c, kind, x, y, r) {            // one shape per color
     case 6: poly(6, 0); break;
     case 7: for (let i = 0; i < 5; i++) { const a = i * Math.PI * .4 - Math.PI / 2, px = x + r * .55 * Math.cos(a), py = y + r * .55 * Math.sin(a); c.moveTo(px + r * .42, py); c.arc(px, py, r * .42, 0, 7); } break;
     case 8: { const w = r * .34; c.rect(x - w, y - r, w * 2, r * 2); c.rect(x - r, y - w, r - w, w * 2); c.rect(x + w, y - w, r - w, w * 2); } break;
+    case 9: c.arc(x, y, r * .95, .5, 5.6); c.arc(x + r * .42, y, r * .62, 5.1, 1.18, true); c.closePath(); break;
   }
   c.fill();
 }
@@ -46,12 +51,12 @@ export function createBoard(canvas) {
   const ctx = canvas.getContext('2d');
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
   let W = 0, H = 0, dpr = 1, geo = null, level = null, state = null;
-  let v = blank(), run = 0, clock = 0, last = 0, raf = 0, dead = false;
-  let timers = [], pending = 0, chain = Promise.resolve(), idlers = [];
-  let sprites = new Map(), hintId = null, phase = 0, haste = 1;
+  let v = blank(), clock = 0, last = 0, raf = 0, dead = false;
+  let busy = false, busyFor = 0, speed = 0, idlers = [];
+  let sprites = new Map(), hintId = null, phase = 0;
 
   function blank() {
-    return {lot: [], leaving: [], parked: [], away: [], tokens: [], flying: [], queue: {i: 0, left: 0}, bumps: new Map()};
+    return {lot: [], leaving: [], parked: [], order: [], away: [], tokens: [], hopping: [], queue: {i: 0, left: 0}, bumps: new Map()};
   }
 
   // ---------- where things go ----------
@@ -80,18 +85,22 @@ export function createBoard(canvas) {
       const f = (d - len[lo]) / (len[hi] - len[lo] || 1), a = pts[lo], b = pts[hi];
       return {x: lerp(a[0], b[0], f), y: lerp(a[1], b[1], f), a: Math.atan2(b[1] - a[1], b[0] - a[0])};
     };
+    // The exit is the lowest point of the left loop.
+    let low = 0;
+    pts.forEach((p, i) => { if (p[0] < cx && (!low || p[1] > pts[low][1])) low = i; });
+    const exit = {u: len[low] / len[N], x: pts[low][0], y: pts[low][1]};
     const sw = Math.min(row.w * .92 / MAX_SPOTS, row.h * .8), sx = row.x + (row.w - sw * MAX_SPOTS) / 2;
     const spots = Array.from({length: MAX_SPOTS}, (_, i) => ({x: sx + sw * (i + .5), y: row.y + row.h * .44, w: sw * .84, h: Math.min(row.h * .84, sw * 1.15)}));
     const cell = Math.min(lot.w / (level.w + .4), lot.h / (level.h + .4), 74);
     const lx = lot.x + (lot.w - cell * level.w) / 2, ly = lot.y + (lot.h - cell * level.h) / 2;
-    return {land, top, row, lot, laneY: top.y + laneH / 2 + 4, laneH, wide, cx, cy, r, pts, at, spots, cell, lx, ly};
+    return {land, top, row, lot, laneY: top.y + laneH / 2 + 4, laneH, wide, cx, cy, r, pts, at, exit, spots, cell, lx, ly};
   }
 
-  const busBox = id => {
-    const b = level.buses[id], n = LENGTH[b.size], c = geo.cell, wide = isWide(b.dir);
-    return {x: geo.lx + (b.x + (wide ? n : 1) / 2) * c, y: geo.ly + (b.y + (wide ? 1 : n) / 2) * c, w: (wide ? n : 1) * c, h: (wide ? 1 : n) * c};
+  const busBox = id => {                        // center and size, before turning it the way it points
+    const g = rect(level.buses[id]), c = geo.cell;
+    return {x: geo.lx + g.x * c, y: geo.ly + g.y * c, ux: g.ux, uy: g.uy, w: LENGTH[level.buses[id].size] * c, h: c};
   };
-  const angle = {R: 0, D: Math.PI / 2, L: Math.PI, U: -Math.PI / 2};
+  const angle = Object.fromEntries(Object.entries(STEP).map(([dir, [x, y]]) => [dir, Math.atan2(y, x)]));
   const mouth = side => ({x: geo.cx + (side ? 1 : -1) * geo.wide * .7, y: geo.laneY});
   const slotAt = slot => geo.at(slot / level.loopCap + phase);
 
@@ -117,7 +126,8 @@ export function createBoard(canvas) {
       g.fillStyle = 'rgba(255,255,255,.22)'; g.beginPath(); g.roundRect(m * 2, m * 1.7, w - 4 * m - c * .2, bh * .2, rad * .5); g.fill();
       g.fillStyle = '#d8f3ff'; g.beginPath(); g.roundRect(w - m - c * .24, h * .24, c * .15, h * .48, c * .05); g.fill();
       g.fillStyle = '#fff8c9'; for (const y of [.17, .74]) { g.beginPath(); g.arc(w - m - c * .06, h * y + h * .04, c * .05, 0, 7); g.fill(); }
-      g.fillStyle = '#fff';
+      if (color === 9 && !hidden) { g.strokeStyle = dark; g.lineWidth = Math.max(1, c * .035); g.beginPath(); g.roundRect(m, m, w - 2 * m, bh, rad); g.stroke(); }
+      g.fillStyle = hidden ? '#fff' : markOn(color);
       g.save(); g.translate(c * .45, h * .48); g.rotate(-angle[dir]);
       if (hidden) { g.font = `800 ${c * .55}px ui-rounded, system-ui, sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('?', 0, c * .03); }
       else symbol(g, color, 0, 0, c * .2);
@@ -135,7 +145,7 @@ export function createBoard(canvas) {
       g.fillStyle = 'rgba(43,42,76,.25)'; g.beginPath(); g.ellipse(x, y + r * .75, r * .85, r * .4, 0, 0, 7); g.fill();
       g.fillStyle = dark; g.beginPath(); g.arc(x, y + r * .2, r * .88, 0, 7); g.fill();
       g.fillStyle = main; g.beginPath(); g.arc(x, y - r * .1, r * .85, 0, 7); g.fill();
-      if (r > 6) { g.fillStyle = 'rgba(255,255,255,.9)'; symbol(g, color, x, y - r * .1, r * .42); }
+      if (r > 6) { g.globalAlpha = .9; g.fillStyle = markOn(color); symbol(g, color, x, y - r * .1, r * .42); }
     });
   }
   const stamp = (s, x, y, a = 0, k = 1) => {
@@ -168,7 +178,10 @@ export function createBoard(canvas) {
     // waiting lines and track, drawn as one road
     const y = geo.laneY, gap = geo.r * 3.85 * k, N = pts.length, right = top.x + top.w;
     const lane = [[top.x - 5, y], [right, y]], ramp = [[geo.cx, y], [geo.cx, geo.cy]], track = [...pts, pts[1]];
-    for (const [w, c] of [[rim, ROAD_EDGE], [wide, ROAD]]) { road(lane, w * k, c); road(ramp, w * k, c); road(track, w, c); }
+    const {exit, row} = geo, out = [[exit.x, exit.y], [exit.x, row.y + 2]];
+    for (const [w, c] of [[rim, ROAD_EDGE], [wide, ROAD]]) { road(lane, w * k, c); road(ramp, w * k, c); road(track, w, c); road(out, w * .8, c); }
+    ctx.fillStyle = 'rgba(255,255,255,.75)'; ctx.beginPath();   // this way out
+    { const q = geo.r * 1.1, ay = Math.max(row.y - q * 1.3, exit.y + wide * .5); ctx.moveTo(exit.x - q, ay); ctx.lineTo(exit.x + q, ay); ctx.lineTo(exit.x, ay + q * 1.1); ctx.fill(); }
     ctx.save(); ctx.beginPath(); ctx.rect(top.x, top.y, top.w, top.h); ctx.clip();
     for (const side of [0, 1]) {
       let n = 0, x = 0;
@@ -212,18 +225,18 @@ export function createBoard(canvas) {
         if (f >= 1) v.bumps.delete(id); else { const k = Math.sin(f * Math.PI) * cell * .16; x += STEP[b.dir][0] * k; by += STEP[b.dir][1] * k; }
       }
       const glow = id === hintId;
-      if (glow) { ctx.fillStyle = `rgba(239,64,86,${.45 + .3 * Math.sin(clock / 160)})`; ctx.beginPath(); ctx.roundRect(x - box.w / 2 - 5, by - box.h / 2 - 5, box.w + 10, box.h + 10, cell * .3); ctx.fill(); }
+      if (glow) { ctx.save(); ctx.translate(x, by); ctx.rotate(angle[b.dir]); ctx.fillStyle = `rgba(239,64,86,${.45 + .3 * Math.sin(performance.now() / 160)})`; ctx.beginPath(); ctx.roundRect(-box.w / 2 - 5, -box.h / 2 - 5, box.w + 10, box.h + 10, cell * .3); ctx.fill(); ctx.restore(); }
       stamp(busSprite(b.color, b.size, isMystery(state, id), b.dir), x, by, angle[b.dir]);
     }
     for (const t of v.leaving) {
       const b = level.buses[t.id], box = busBox(t.id), [dx, dy] = STEP[b.dir], s = busSprite(b.color, b.size, false, b.dir);
-      const f = clamp((clock - t.t0) / t.dur, 0, 1), edge = (dx ? (dx > 0 ? W - box.x : box.x) : (dy > 0 ? H - box.y : box.y - lot.y + cell)) ;
-      const far = Math.min(edge, cell * (level.w + level.h));
+      const f = clamp((clock - t.t0) / t.dur, 0, 1), top = lot.y - cell;
+      const far = Math.min(dx ? (dx > 0 ? W - box.x : box.x) / Math.abs(dx) : Infinity, dy ? (dy > 0 ? H - box.y : box.y - top) / Math.abs(dy) : Infinity);
       const ex = box.x + dx * far, ey = box.y + dy * far;
       if (t.spot === undefined) stamp(s, lerp(box.x, ex, f * f), lerp(box.y, ey, f * f), angle[b.dir]);
       else {
         const p = geo.spots[t.spot], g = ease(clamp((clock - t.t1) / t.dur1, 0, 1)), k = parkedScale(b.size, p);
-        stamp(s, lerp(ex, p.x, g), lerp(ey, p.y, g), lerp(angle[b.dir], b.dir === 'D' || b.dir === 'L' ? Math.PI * 1.5 : -Math.PI / 2, g), lerp(1, k, g));
+        stamp(s, lerp(ex, p.x, g), lerp(ey, p.y, g), lerp(angle[b.dir], angle[b.dir] > Math.PI / 2 - .01 ? Math.PI * 1.5 : -Math.PI / 2, g), lerp(1, k, g));
       }
     }
     for (const t of v.away) {
@@ -231,9 +244,9 @@ export function createBoard(canvas) {
       ctx.globalAlpha = 1 - f * .3; stamp(s, lerp(q.x, geo.row.x + geo.row.w + 120, f * f), q.y + Math.sin(f * 1.6) * q.h * .5, lerp(-Math.PI / 2, 0, Math.min(1, f * 3)), parkedScale(t.size, q)); ctx.globalAlpha = 1;
     }
     v.away = v.away.filter(t => clock - t.t0 < t.dur);
-    for (const t of v.flying) {
-      const f = ease(clamp((clock - t.t0) / t.dur, 0, 1)), q = geo.spots[t.spot];
-      rowOfPeople(t.color, lerp(t.x, q.x, f), lerp(t.y, q.y, f) - Math.sin(f * Math.PI) * 16, lerp(t.a, Math.PI / 2, f), 1 - f * .55);
+    for (const t of v.hopping) {                 // down the way out, then over to the bus
+      const f = clamp((clock - t.t0) / t.dur, 0, 1), q = geo.spots[t.spot], my = geo.row.y, g = 1 - f;
+      rowOfPeople(t.color, g * g * t.x + 2 * f * g * t.x + f * f * q.x, g * g * t.y + 2 * f * g * my + f * f * q.y, lerp(t.a, Math.PI * 1.5, f), 1 - f * .55);
     }
   }
   const parkedScale = (size, s) => Math.min((s.h - 6) / (LENGTH[size] * geo.cell), (s.w - 6) / geo.cell);
@@ -247,83 +260,89 @@ export function createBoard(canvas) {
   function frame(now) {
     if (dead) return;
     const dt = Math.min(50, now - (last || now)); last = now;
-    clock += dt * Math.max(haste, pending > 1 ? Math.min(5, pending + 1) : 1);
-    if (!still) phase = (phase + dt / 32000) % 1;
-    const due = timers.filter(t => t.at <= clock);
-    if (due.length) { timers = timers.filter(t => t.at > clock); due.forEach(t => t.go()); }
-    if (level && W && H) draw();
+    if (level && geo && W && H) { move(dt); draw(); }
     raf = requestAnimationFrame(frame);
   }
-  const wait = ms => new Promise(go => timers.push({at: clock + ms, go}));
 
-  // ---------- replaying events ----------
-  function enter(e) {
-    const from = mouth(e.block % 2), taken = new Set(v.tokens.map(t => t.slot));
-    const free = Array.from({length: level.loopCap}, (_, i) => i).filter(i => !taken.has(i));
-    // Fill the longest empty stretch in order, so a color walks as a group.
-    let start = free[0], best = 0;
-    for (const f of free) {
-      if (!taken.has((f + level.loopCap - 1) % level.loopCap)) continue;
-      let n = 0; while (n < level.loopCap && !taken.has((f + n) % level.loopCap)) n++;
-      if (n > best) { best = n; start = f; }
-    }
-    for (let k = 0, slot = start; k < e.rows; slot = (slot + 1) % level.loopCap) {
-      if (taken.has(slot)) continue;
-      v.tokens.push({color: e.color, slot, from: true, fx: from.x, fy: from.y, t0: clock + k * 25, dur: 420}); k++;
-    }
-    v.queue.left -= e.rows;
-    if (!v.queue.left) v.queue = {i: e.block + 1, left: level.queue[e.block + 1]?.[1] ?? 0};
+  // ---------- the moving world ----------
+  const seatsFor = color => v.order.find(p => p.color === color && p.left > p.coming);
+  function settled() {
+    if (v.leaving.length || v.hopping.length) return false;
+    if (v.tokens.length < level.loopCap && v.queue.i < level.queue.length) return false;
+    return !v.tokens.some(t => seatsFor(t.color));
   }
 
-  // A long chain of buses filling up plays faster instead of making you wait.
-  const lasts = e => e.type === 'park' ? 680 : e.type === 'board' ? e.rows * 72 + 356 : e.type === 'leave' ? 176 : e.type === 'enter' ? 216 : 0;
+  function move(dt) {
+    busy = !settled();
+    busyFor = busy ? busyFor + dt : 0;
+    // Buses waiting for a spot mean the player is ahead, so the track hurries after them.
+    const waiting = v.leaving.filter(t => t.t1 === undefined && clock > t.t0 + t.dur).length;
+    const haste = Math.min(7, 1 + clamp((busyFor - PATIENCE) / 900, 0, 6) + waiting * 1.2);
+    dt *= haste; clock += dt;
+    const want = busy ? 1 / LAP : still ? 0 : 1 / IDLE_LAP;
+    speed = busy ? Math.max(speed, want * .6) + (want - speed) * Math.min(1, dt / 250) * .4 : speed + (want - speed) * Math.min(1, dt / 400);
+    // Turn in steps shorter than one place, so nobody slips past the exit.
+    const turn = dt * Math.min(speed, 1 / LAP), steps = Math.max(1, Math.ceil(turn * level.loopCap * 8));
+    for (let i = 0; i < steps; i++) step(turn / steps);
+    for (const h of v.hopping.filter(h => clock >= h.t0 + h.dur)) land(h);
+    park();
+    v.away = v.away.filter(t => clock - t.t0 < t.dur);
+    if (busy && settled()) busy = false;
+    if (!busy) { const list = idlers; idlers = []; list.forEach(go => go()); }
+  }
 
-  async function replay(events, mine) {
-    haste = Math.max(1, events.reduce((a, e) => a + lasts(e), 0) / LONGEST);
-    for (const e of events) {
-      if (mine !== run) return;
-      if (e.type === 'park') {
-        const t = v.leaving.find(t => t.id === e.id), b = level.buses[e.id];
-        if (clock < t.t0 + t.dur) await wait(t.t0 + t.dur - clock);
-        if (mine !== run) return;
-        t.spot = e.spot; t.t1 = clock; t.dur1 = 380;
-        await wait(380);
-        if (mine !== run) return;
-        v.leaving = v.leaving.filter(x => x !== t);
-        v.parked[e.spot] = {id: e.id, color: b.color, size: b.size, left: CAPACITY[b.size]};
-      } else if (e.type === 'board') {
-        const s = geo.spots[e.spot];
-        const picked = v.tokens.filter(t => t.color === e.color).map(t => ({t, p: tokenPos(t)}))
-          .sort((a, b) => Math.hypot(a.p.x - s.x, a.p.y - s.y) - Math.hypot(b.p.x - s.x, b.p.y - s.y)).slice(0, e.rows);
-        for (const {t, p} of picked) {
-          v.tokens.splice(v.tokens.indexOf(t), 1);
-          const f = {color: t.color, x: p.x, y: p.y, a: p.a, spot: e.spot, t0: clock, dur: 330};
-          v.flying.push(f);
-          wait(330).then(() => { if (mine === run) { v.flying.splice(v.flying.indexOf(f), 1); v.parked[e.spot].left--; } });
-          await wait(55);
-          if (mine !== run) return;
-        }
-        await wait(340);
-      } else if (e.type === 'leave') {
-        const p = v.parked[e.spot];
-        v.parked[e.spot] = null;
-        v.away.push({...p, spot: e.spot, t0: clock, dur: 650});
-        await wait(160);
-      } else if (e.type === 'enter') { enter(e); await wait(200); }
+  function step(turn) {
+    const here = new Map(v.tokens.map(t => [t.slot, t])), before = phase;
+    phase += turn;
+    for (let slot = 0; slot < level.loopCap; slot++) {
+      const u = slot / level.loopCap, passes = at => Math.floor(u + phase - at) > Math.floor(u + before - at);
+      const t = here.get(slot);
+      if (t && passes(geo.exit.u)) {
+        const bus = seatsFor(t.color);
+        if (!bus) continue;
+        const p = tokenPos(t);
+        bus.coming++; v.tokens.splice(v.tokens.indexOf(t), 1);
+        v.hopping.push({color: t.color, x: p.x, y: p.y, a: p.a, spot: v.parked.indexOf(bus), bus, t0: clock, dur: 420});
+      } else if (!t && v.queue.i < level.queue.length && passes(JOIN)) {
+        const {i, left} = v.queue, from = mouth(i % 2);
+        v.tokens.push({color: level.queue[i][0], slot, from: true, fx: from.x, fy: from.y, t0: clock, dur: 300});
+        v.queue = left > 1 ? {i, left: left - 1} : {i: i + 1, left: level.queue[i + 1]?.[1] ?? 0};
+      }
     }
   }
 
-  function finish() {
-    haste = 1;
-    if (--pending === 0) { const list = idlers; idlers = []; list.forEach(go => go()); }
+  function land(h) {
+    const bus = h.bus;
+    v.hopping.splice(v.hopping.indexOf(h), 1);
+    bus.left--; bus.coming--;
+    if (bus.left) return;
+    v.parked[h.spot] = null; v.order.splice(v.order.indexOf(bus), 1);
+    v.away.push({...bus, spot: h.spot, t0: clock, dur: 650});
+  }
+
+  // Buses park in the order they were tapped, each in the first spot that looks free. When taps
+  // outrun the track that can be another spot than the engine's, which makes no difference to the game.
+  function park() {
+    for (const t of [...v.leaving]) {
+      if (t.t1 === undefined) {
+        const spot = v.parked.findIndex((p, i) => !p && !v.leaving.some(o => o.spot === i));
+        if (clock < t.t0 + t.dur || spot < 0) break;
+        t.spot = spot; t.t1 = clock;
+      } else if (clock >= t.t1 + t.dur1) {
+        const b = level.buses[t.id], bus = {id: t.id, color: b.color, size: b.size, left: CAPACITY[b.size], coming: 0};
+        v.leaving.splice(v.leaving.indexOf(t), 1);
+        v.parked[t.spot] = bus; v.order.push(bus);
+      }
+    }
   }
 
   const api = {
     show(s, l) {
-      run++; level = l; state = s; hintId = null; v = blank();
-      timers.forEach(t => t.go()); timers = [];
+      level = l; state = s; hintId = null; v = blank();
+      busyFor = 0; phase = phase % 1;
       v.lot = [...s.lot]; v.queue = {...s.queue};
-      v.parked = s.parked.map(p => p && {id: p.id, color: p.color, left: p.left, size: l.buses[p.id].size});
+      v.parked = s.parked.map(p => p && {id: p.id, color: p.color, left: p.left, coming: 0, size: l.buses[p.id].size});
+      v.order = s.order.map(id => v.parked.find(p => p?.id === id));
       // At the start, show passengers in the order they arrived; later, by color.
       const fresh = s.lot.length === l.buses.length, rows = [];
       if (fresh) l.queue.slice(0, s.queue.i + 1).forEach(([c, n], i) => { const k = i < s.queue.i ? n : n - s.queue.left; for (let j = 0; j < k; j++) rows.push(c); });
@@ -335,11 +354,10 @@ export function createBoard(canvas) {
       state = next; hintId = null;
       if (events[0]?.type === 'bump') { v.bumps.set(events[0].id, clock); return; }
       if (!events.length) return;
-      const mine = run, id = events[0].id;
+      const {id} = events[0];
       v.lot.splice(v.lot.indexOf(id), 1);
-      v.leaving.push({id, t0: clock, dur: 300});
-      pending++;
-      chain = chain.then(() => replay(events, mine)).then(finish, err => { finish(); throw err; });
+      v.leaving.push({id, t0: clock, dur: 300, dur1: 380});
+      busy = true; busyFor = Math.min(busyFor, PATIENCE);
     },
     addSpot(next) { state = next; while (v.parked.length < next.parked.length) v.parked.push(null); },
     hint(id) { hintId = id; },
@@ -347,8 +365,8 @@ export function createBoard(canvas) {
       if (!geo) return null;
       const slack = geo.cell * .25; let best = null, near = slack;
       for (const id of state.lot) {
-        const b = busBox(id), d = Math.hypot(Math.max(0, Math.abs(px - b.x) - b.w / 2), Math.max(0, Math.abs(py - b.y) - b.h / 2));
-        if (d === 0) return id;
+        const b = busBox(id), dx = px - b.x, dy = py - b.y, along = Math.abs(dx * b.ux + dy * b.uy), across = Math.abs(dx * b.uy - dy * b.ux);
+        const d = Math.hypot(Math.max(0, along - b.w / 2), Math.max(0, across - b.h / 2));
         if (d < near) { near = d; best = id; }
       }
       return best;
@@ -361,12 +379,19 @@ export function createBoard(canvas) {
       W = box.width; H = box.height; dpr = d;
       canvas.width = Math.round(W * d); canvas.height = Math.round(H * d);
       sprites.clear();
-      if (level && W && H) { geo = layout(); draw(); }
+      if (level && W && H) {
+        geo = layout();
+        for (const h of v.hopping) { h.x = geo.exit.x; h.y = geo.exit.y; }   // old places mean nothing on the new layout
+        for (const t of v.tokens) t.from = null;
+        draw();
+      }
     },
-    idle: () => pending ? new Promise(go => idlers.push(go)) : Promise.resolve(),
+    exitPoint: () => ({x: geo.exit.x, y: geo.exit.y}),
+    idle: () => new Promise(go => idlers.push(go)),
     snapshot: () => ({
       lot: [...v.lot], parked: v.parked.map(p => p && [p.id, p.left]),
       loop: level.colors ? Array.from({length: level.colors}, (_, c) => v.tokens.filter(t => t.color === c).length) : [], queue: {...v.queue},
+      hopping: v.hopping.map(({x, y}) => ({x, y})),
     }),
     destroy() { dead = true; cancelAnimationFrame(raf); },
   };

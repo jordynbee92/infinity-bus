@@ -6,14 +6,36 @@ export const CAPACITY = {S: 4, M: 6, L: 9};    // rows of passengers
 export const SEATS_PER_ROW = 4;
 export const BASE_SPOTS = 4;
 export const MAX_SPOTS = 7;
-export const STEP = {U: [0, -1], D: [0, 1], L: [-1, 0], R: [1, 0]};
+const D = Math.SQRT1_2;
+export const STEP = {U: [0, -1], D: [0, 1], L: [-1, 0], R: [1, 0], UR: [D, -D], UL: [-D, -D], DR: [D, D], DL: [-D, D]};
+export const WIDTH = .86;                       // of a bus, in cells; its length also gives up the same gap
 
-export const isWide = dir => dir === 'L' || dir === 'R';
+export const isAngled = dir => dir.length === 2;
 
-export function cells(bus) {
-  const out = [];
-  for (let i = 0; i < LENGTH[bus.size]; i++) out.push(isWide(bus.dir) ? [bus.x + i, bus.y] : [bus.x, bus.y + i]);
-  return out;
+// The ground a bus covers: center, unit vector the way it points, half its length and width.
+// x, y is the top left cell of a straight bus, but the center of an angled one.
+export function rect(bus, width = WIDTH) {
+  const [ux, uy] = STEP[bus.dir], n = LENGTH[bus.size], turned = isAngled(bus.dir);
+  return {
+    x: bus.x + (turned ? 0 : ux ? n / 2 : .5), y: bus.y + (turned ? 0 : uy ? n / 2 : .5),
+    ux, uy, long: (n - 1 + WIDTH) / 2, wide: width / 2,
+  };
+}
+
+// Two rectangles are apart if some side of one has all of the other beyond it.
+export function overlaps(a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const reach = (r, x, y) => r.long * Math.abs(r.ux * x + r.uy * y) + r.wide * Math.abs(r.ux * y - r.uy * x);
+  for (const [x, y] of [[a.ux, a.uy], [-a.uy, a.ux], [b.ux, b.uy], [-b.uy, b.ux]])
+    if (Math.abs(dx * x + dy * y) >= reach(a, x, y) + reach(b, x, y) - 1e-9) return false;
+  return true;
+}
+
+// Would `bus`, driving off the way it points, hit `other`?
+const FAR = 100;
+export function inPath(bus, other, width = .8) {
+  const r = rect(bus, width), ahead = r.long + FAR / 2;
+  return overlaps({...r, x: r.x + r.ux * ahead, y: r.y + r.uy * ahead, long: FAR / 2}, rect(other));
 }
 
 // Buses never move within the lot, so who can block whom is fixed per level.
@@ -21,16 +43,10 @@ const blockerCache = new WeakMap();
 export function blockers(level) {
   let all = blockerCache.get(level);
   if (all) return all;
-  const grid = new Map();
-  for (const b of level.buses) for (const [x, y] of cells(b)) grid.set(y * level.w + x, b.id);
-  all = level.buses.map(b => {
-    const [dx, dy] = STEP[b.dir], body = cells(b), nose = b.dir === 'R' || b.dir === 'D' ? body.at(-1) : body[0];
-    const found = [];
-    for (let x = nose[0] + dx, y = nose[1] + dy; x >= 0 && y >= 0 && x < level.w && y < level.h; x += dx, y += dy) {
-      const id = grid.get(y * level.w + x);
-      if (id !== undefined && !found.includes(id)) found.push(id);
-    }
-    return found;                               // nearest first
+  const ground = level.buses.map(b => rect(b));
+  all = level.buses.map((b, i) => {
+    const me = ground[i], ahead = id => (ground[id].x - me.x) * me.ux + (ground[id].y - me.y) * me.uy;
+    return level.buses.filter(o => o !== b && inPath(b, o)).map(o => o.id).sort((p, q) => ahead(p) - ahead(q));   // nearest first
   });
   blockerCache.set(level, all);
   return all;
