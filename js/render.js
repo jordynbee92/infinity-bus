@@ -15,8 +15,9 @@ if (!CanvasRenderingContext2D.prototype.roundRect) {  // iPadOS 15 and older
   };
 }
 const markOn = color => color === 9 ? '#4b4a70' : '#fff';   // symbols and arrows; white needs a dark one
-const LAP = 3400, IDLE_LAP = 16000;            // ms for one turn of the track, with and without people boarding
-const PATIENCE = 1500;                         // ms before a long chain starts to speed up
+const LAP = 4200, IDLE_LAP = 14000;            // ms for one turn of the track, with and without people boarding
+const PATIENCE = 2500;                         // ms before a long chain starts to speed up
+const HURRY = 1.4;                             // the most it ever speeds up when catching up
 const JOIN = .5;                               // where on the track new people step on: the crossing, upper strand
 const lerp = (a, b, t) => a + (b - a) * t;
 const ease = t => t < .5 ? 2 * t * t : 1 - (2 - 2 * t) ** 2 / 2;
@@ -52,7 +53,7 @@ export function createBoard(canvas) {
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
   let W = 0, H = 0, dpr = 1, geo = null, level = null, state = null;
   let v = blank(), clock = 0, last = 0, raf = 0, dead = false;
-  let busy = false, busyFor = 0, speed = 0, idlers = [];
+  let busy = false, busyFor = 0, speed = 0, haste = 1, idlers = [];
   let sprites = new Map(), hintId = null, phase = 0;
 
   function blank() {
@@ -277,10 +278,11 @@ export function createBoard(canvas) {
     busyFor = busy ? busyFor + dt : 0;
     // Buses waiting for a spot mean the player is ahead, so the track hurries after them.
     const waiting = v.leaving.filter(t => t.t1 === undefined && clock > t.t0 + t.dur).length;
-    const haste = Math.min(7, 1 + clamp((busyFor - PATIENCE) / 900, 0, 6) + waiting * 1.2);
+    const rush = Math.max(clamp((busyFor - PATIENCE) / 3000, 0, 1), Math.min(1, waiting / 2));
+    haste += (1 + (HURRY - 1) * rush - haste) * Math.min(1, dt / 400);
     dt *= haste; clock += dt;
     const want = busy ? 1 / LAP : still ? 0 : 1 / IDLE_LAP;
-    speed = busy ? Math.max(speed, want * .6) + (want - speed) * Math.min(1, dt / 250) * .4 : speed + (want - speed) * Math.min(1, dt / 400);
+    speed += (want - speed) * Math.min(1, dt / 300);
     // Turn in steps shorter than one place, so nobody slips past the exit.
     const turn = dt * Math.min(speed, 1 / LAP), steps = Math.max(1, Math.ceil(turn * level.loopCap * 8));
     for (let i = 0; i < steps; i++) step(turn / steps);
@@ -391,7 +393,7 @@ export function createBoard(canvas) {
     snapshot: () => ({
       lot: [...v.lot], parked: v.parked.map(p => p && [p.id, p.left]),
       loop: level.colors ? Array.from({length: level.colors}, (_, c) => v.tokens.filter(t => t.color === c).length) : [], queue: {...v.queue},
-      hopping: v.hopping.map(({x, y}) => ({x, y})),
+      turned: phase, hopping: v.hopping.map(({x, y}) => ({x, y})),
     }),
     destroy() { dead = true; cancelAnimationFrame(raf); },
   };

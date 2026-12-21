@@ -1,8 +1,8 @@
 // Keeps the whole game on the device so it works offline. Raise VERSION to ship an update.
-const VERSION = 'infinity-bus-2';
+const VERSION = 'infinity-bus-3';
 const FILES = [
   'index.html', 'css/style.css', 'js/main.js', 'js/engine.js', 'js/game.js', 'js/render.js', 'js/solver.js', 'js/rng.js',
-  'js/love.js', 'js/storage.js', 'js/levels.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'
+  'js/love.js', 'js/storage.js', 'js/update.js', 'js/levels.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'
 ];
 
 self.addEventListener('install', e => e.waitUntil(

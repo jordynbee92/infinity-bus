@@ -5,6 +5,7 @@ import {createBoard} from './render.js';
 import {hint} from './solver.js';
 import {askLove} from './love.js';
 import {load, save, finish} from './storage.js';
+import {createUpdater} from './update.js';
 
 const $ = id => document.getElementById(id);
 const board = createBoard($('board'));
@@ -57,6 +58,7 @@ function refresh() {                              // redraw from scratch: new le
 function buttons() { $('undo').disabled = !game.taps.length; }
 
 function play(id) {
+  if (game.state.status === 'stuck') { turn++; return stuck(); }   // the track may still be catching up
   const events = game.tap(id);
   board.play(events, game.state);
   buttons();
@@ -143,6 +145,28 @@ $('hint').onclick = () => {
 new ResizeObserver(() => { if (!$('play').hidden) board.resize(); }).observe($('stage'));
 document.addEventListener('dblclick', e => e.preventDefault());
 
-if (progress.current) start(progress.current); else home();
+const updater = createUpdater(navigator.serviceWorker);
+let sayTimer;
+function say(text, back) {
+  $('refresh-text').textContent = text;
+  clearTimeout(sayTimer);
+  if (back) sayTimer = setTimeout(() => { $('refresh-text').textContent = 'Refresh'; }, 3000);
+}
+$('refresh').onclick = async () => {              // moves are saved as they are made, so reloading is safe
+  $('refresh').disabled = true;
+  say('Checking…');
+  const found = await updater.check();
+  if (found === 'new') {
+    try { sessionStorage.setItem('refreshed', '1'); } catch { /* only skips the "Updated" note */ }
+    return location.reload();
+  }
+  $('refresh').disabled = false;
+  say(found === 'same' ? 'Up to date' : 'No connection', true);
+};
+let refreshed = false;
+try { refreshed = !!sessionStorage.getItem('refreshed'); sessionStorage.removeItem('refreshed'); } catch { /* no note, then */ }
+
+if (progress.current && !refreshed) start(progress.current); else home();
+if (refreshed) say('Updated', true);
 document.documentElement.dataset.ready = 'yes';
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.search === '?offline')) navigator.serviceWorker.register('sw.js');

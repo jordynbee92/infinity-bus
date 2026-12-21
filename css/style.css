@@ -33,6 +33,8 @@ button.main { background: var(--heart); color: #fff; box-shadow: 0 3px 0 var(--h
 #love .ends { display: flex; justify-content: space-between; padding: 0 16px; font-size: 20px; }
 #love .reply { min-height: 1.4em; margin: 12px 0; }
 #love button { width: 100%; margin-top: 10px; }
+#home { position: relative; }
+#refresh { position: absolute; right: calc(16px + env(safe-area-inset-right)); top: calc(10px + env(safe-area-inset-top)); min-height: 44px; padding: 6px 14px; font-size: 16px; }
 #masthead { text-align: center; padding: 28px 20px 20px; }
 #masthead h1 { font-size: 46px; line-height: 1.1; }
 #masthead p { margin: 6px 0 16px; }
