@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Infinity Bus</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#dff1ea">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Infinity Bus">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<main id="home" hidden>
+  <div id="masthead"><h1>Infinity Bus</h1><p id="progress"></p><button id="continue" class="big main"></button></div>
+  <div id="tiles"></div>
+</main>
+<main id="play" hidden>
+  <header>
+    <button id="levels" class="pill">Levels</button>
+    <h1 id="title">Level 1</h1>
+    <button id="restart" class="pill">Restart</button>
+  </header>
+  <div id="stage"><canvas id="board" aria-label="Game board"></canvas><p id="toast" role="status"></p></div>
+  <footer>
+    <button id="undo" class="big">Undo</button>
+    <button id="hint" class="big">Hint</button>
+  </footer>
+</main>
+<div id="panel" class="shade" hidden><section role="dialog" aria-modal="true" aria-labelledby="panel-title">
+  <h2 id="panel-title"></h2><p id="panel-text"></p><div id="panel-buttons"></div>
+</section></div>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
